@@ -29,6 +29,15 @@ def test_real_trading_days_remain_open(run_date):
     assert calendar_module.is_trading_day(run_date) is True
 
 
+@pytest.mark.parametrize(("created_at", "expected"), [
+    ("2026-12-08T00:19:15Z", "2026-12-07"),
+    ("2026-12-08T11:01:00Z", "2026-12-08"),
+    ("2026-12-07T10:59:00Z", "2026-12-04"),
+])
+def test_schedule_resolves_latest_due_weekday_slot(created_at, expected):
+    assert calendar_module.scheduled_run_date(created_at) == expected
+
+
 @pytest.mark.parametrize("days", [[], ["2025-01-02", "2025-12-31"], ["2026-09-24", None, "2026-10-08"]])
 def test_incomplete_calendar_is_not_a_holiday(monkeypatch, days):
     monkeypatch.setattr(ak, "tool_trade_date_hist_sina", lambda: pd.DataFrame({"trade_date": days}))

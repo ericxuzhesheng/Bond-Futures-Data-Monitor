@@ -3,6 +3,7 @@
 import pytest
 import bond_futures_monitor.cli as cli_module
 from bond_futures_monitor.cli import resolve_run_date, run_daily_pipeline
+from bond_futures_monitor.collectors.status import CollectionResult
 from bond_futures_monitor.config import get_settings
 from bond_futures_monitor.database import connect, init_db, insert_futures_quotes
 
@@ -80,3 +81,23 @@ def test_run_daily_pipeline_rolls_back_partial_refresh(monkeypatch, tmp_path):
             (RUN_DATE,),
         ).fetchone()
         assert row["close_price"] == 100.0
+
+
+@pytest.mark.parametrize(("today", "as_of_macro"), [("2026-12-10", False), ("2026-12-08", True)])
+def test_point_in_time_daily_pipeline_requires_dated_macro(monkeypatch, tmp_path, today, as_of_macro):
+    def fail_current_macro(*_):
+        pytest.fail("historical runs must not query current monthly macro data")
+
+    for name in ("collect_futures_quotes", "collect_bond_yields", "collect_funding_rates",
+                 "collect_open_market_operations", "collect_policy_news"):
+        monkeypatch.setattr(cli_module, name, lambda *_: [])
+    monkeypatch.setattr(cli_module, "resolve_run_date", lambda _: today)
+    monkeypatch.setattr(cli_module, "collect_macro_indicators", fail_current_macro)
+    monkeypatch.setattr(cli_module, "collect_nbs_macro_history_result",
+                        lambda _: CollectionResult([], "empty", "nbs", "no releases"))
+    monkeypatch.setattr("akshare.macro_china_lpr", lambda: None)
+
+    with connect(tmp_path / "monitor.db") as conn:
+        init_db(conn)
+        with pytest.raises(RuntimeError, match="Missing point-in-time macro releases for 2026-12-08"):
+            run_daily_pipeline(conn, "2026-12-08", True, tmp_path, as_of_macro=as_of_macro)

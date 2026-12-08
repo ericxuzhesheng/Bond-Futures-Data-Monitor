@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import date
+from datetime import UTC, date, datetime, time, timedelta
 
 import pandas as pd
 
@@ -12,6 +12,17 @@ from bond_futures_monitor.retry import retry_call
 
 
 logger = logging.getLogger(__name__)
+
+
+def scheduled_run_date(created_at: str) -> str:
+    """Select the latest weekday 11:01 UTC slot as of run creation."""
+    created = datetime.fromisoformat(created_at).astimezone(UTC)
+    day = created.date()
+    if created.time() < time(11, 1):
+        day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day.isoformat()
 
 
 def is_trading_day(run_date: str) -> bool:

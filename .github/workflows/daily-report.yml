@@ -2,7 +2,7 @@ name: Daily Bond Futures Report
 
 on:
   schedule:
-    # Beijing time 19:01 = UTC 11:01, weekdays only.
+    # Beijing time 19:01 = UTC 11:01, weekdays only. Keep scheduled_run_date in sync.
     # GitHub scheduled workflows can be delayed or dropped at the start of the hour.
     # The calendar gate below skips exchange holidays before any data refresh.
     - cron: "1 11 * * 1-5"
@@ -14,6 +14,7 @@ on:
         default: "today"
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -44,25 +45,18 @@ jobs:
 
       - name: Resolve run date
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_DATE: ${{ inputs.run_date }}
         run: |
-          INPUT_DATE="${{ github.event.inputs.run_date }}"
-          if [ -z "$INPUT_DATE" ]; then
-            INPUT_DATE="today"
-          fi
-          if [ "$INPUT_DATE" = "today" ]; then
-            # Resolve "today" from the UTC date, not Beijing time. The cron fires
-            # at 11:01 UTC (19:01 Beijing). When GitHub delays the scheduled run
-            # (it routinely does, by hours), a Beijing-based date can roll past
-            # midnight to the next calendar day, which has no market data yet, so
-            # the futures-coverage check aborts the run (this broke 2026-06-15).
-            # The UTC date is stable across any realistic delay (11:01 UTC up to
-            # ~23:59 UTC is the same UTC day) and equals the intended Beijing
-            # trading day for this cron, so it stays correct whether the run is
-            # punctual or hours late.
-            RUN_DATE=$(date -u +%F)
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            CREATED_AT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+            RUN_DATE=$(python -c 'import sys; from bond_futures_monitor.trading_calendar import scheduled_run_date; print(scheduled_run_date(sys.argv[1]))' "$CREATED_AT")
           else
-            RUN_DATE="$INPUT_DATE"
+            RUN_DATE=$(python -c 'import sys; from bond_futures_monitor.cli import resolve_run_date; print(resolve_run_date(sys.argv[1]))' "${INPUT_DATE:-today}")
           fi
+          echo "Resolved trading date: $RUN_DATE"
           echo "RUN_DATE=$RUN_DATE" >> "$GITHUB_ENV"
 
       - name: Check trading calendar
@@ -82,7 +76,15 @@ jobs:
 
       - name: Run daily monitor
         if: steps.calendar.outputs.is_open == 'true'
-        run: python -m bond_futures_monitor.cli run --date "$RUN_DATE"
+        shell: bash
+        env:
+          INPUT_DATE: ${{ inputs.run_date }}
+        run: |
+          args=(run --date "$RUN_DATE")
+          if [[ -n "$INPUT_DATE" && "${INPUT_DATE,,}" != "today" ]]; then
+            args+=(--as-of-macro)
+          fi
+          python -m bond_futures_monitor.cli "${args[@]}"
 
       # The SQLite database is version-controlled (see .gitignore), so each run
       # commits the updated database alongside the report. This gives reliable

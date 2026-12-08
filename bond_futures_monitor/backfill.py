@@ -30,6 +30,7 @@ from bond_futures_monitor.features.daily_features import build_daily_features
 from bond_futures_monitor.reports.csv_export import export_features_csv
 from bond_futures_monitor.reports.daily_report import generate_daily_report
 from bond_futures_monitor.reports.year_index import generate_year_index
+from bond_futures_monitor.retry import retry_call
 from bond_futures_monitor.signals.rule_based import generate_market_signal
 from bond_futures_monitor.validation import validate_real_data_coverage
 
@@ -90,6 +91,13 @@ def macro_rows(releases, lpr, run_date):
     if len(rows) != 5:
         raise RuntimeError(f"Missing point-in-time macro releases for {run_date}")
     return rows
+
+
+def collect_point_in_time_macro(run_date, releases):
+    import akshare as ak
+
+    lpr = retry_call(ak.macro_china_lpr, description="AkShare LPR history")
+    return macro_rows(releases, lpr, run_date)
 
 
 def prepare(cache, year, end):

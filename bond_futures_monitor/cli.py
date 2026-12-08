@@ -8,6 +8,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from bond_futures_monitor.ai.text_signal import classify_news_item
+from bond_futures_monitor.backfill import collect_point_in_time_macro
 from bond_futures_monitor.collectors.curve_comparison import collect_yield_curve_comparison_result
 from bond_futures_monitor.collectors.funding import collect_funding_rates
 from bond_futures_monitor.collectors.futures import collect_futures_quotes
@@ -66,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
 
     run_parser = subparsers.add_parser("run", help="Run the full daily real-data pipeline")
     run_parser.add_argument("--date", default="today", help="Run date in YYYY-MM-DD format, or 'today'")
+    run_parser.add_argument("--as-of-macro", action="store_true",
+                            help="Require publication-dated macro releases even for today's run")
 
     report_parser = subparsers.add_parser("generate-report", help="Generate daily Markdown report")
     report_parser.add_argument("--date", default="today", help="Report date in YYYY-MM-DD format, or 'today'")
@@ -84,7 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             init_db(conn)
             try:
-                run_daily_pipeline(conn, args.date, settings.use_live_data, settings.reports_output_dir)
+                run_daily_pipeline(conn, args.date, settings.use_live_data, settings.reports_output_dir,
+                                   as_of_macro=args.as_of_macro)
                 log_run(conn, args.date, "success", "Daily real-data pipeline completed")
                 generate_daily_report(conn, args.date, settings.reports_output_dir)
                 csv_path = export_features_csv(conn, settings.reports_output_dir)
@@ -109,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     return 1
 
 
-def run_daily_pipeline(conn, run_date: str, use_live_data: bool, reports_output_dir) -> None:
+def run_daily_pipeline(conn, run_date: str, use_live_data: bool, reports_output_dir, *, as_of_macro: bool = False) -> None:
     if not use_live_data:
         raise RuntimeError("USE_LIVE_DATA=0 is not allowed because production output requires real data.")
 
@@ -124,8 +128,13 @@ def run_daily_pipeline(conn, run_date: str, use_live_data: bool, reports_output_
             ("funding_rates", collect_funding_rates(run_date, use_live_data), insert_funding_rates),
             ("open_market_operations", collect_open_market_operations(run_date, use_live_data), insert_open_market_operations),
             ("policy_news", collect_policy_news(run_date, use_live_data), insert_policy_news),
-            ("macro_indicators", collect_macro_indicators(run_date, use_live_data), insert_macro_indicators),
         ]
+        macro_history = collect_nbs_macro_history_result(run_date)
+        if as_of_macro or run_date < resolve_run_date("today"):
+            macro = collect_point_in_time_macro(run_date, macro_history.rows)
+        else:
+            macro = collect_macro_indicators(run_date, use_live_data)
+        core.append(("macro_indicators", macro, insert_macro_indicators))
         for dataset, rows, inserter in core:
             inserter(conn, rows)
             sources = sorted({str(row.get("data_source", "unknown")) for row in rows})
@@ -140,7 +149,7 @@ def run_daily_pipeline(conn, run_date: str, use_live_data: bool, reports_output_
             )
 
         optional = [
-            ("macro_history", collect_nbs_macro_history_result(run_date), insert_macro_history),
+            ("macro_history", macro_history, insert_macro_history),
             ("treasury_issuance_calendar", collect_treasury_issuance_calendar_result(run_date), insert_treasury_issuance_calendar),
             ("yield_curve_comparisons", collect_yield_curve_comparison_result(run_date), insert_yield_curve_comparisons),
         ]
@@ -180,8 +189,7 @@ def resolve_run_date(value: str) -> str:
 
     if value.lower() == "today":
         return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    date.fromisoformat(value)
-    return value
+    return date.fromisoformat(value).isoformat()
 
 
 if __name__ == "__main__":
