@@ -6,10 +6,12 @@ on:
     # GitHub scheduled workflows can be delayed or dropped at the start of the hour.
     # The calendar gate below skips exchange holidays before any data refresh.
     - cron: "1 11 * * 1-5"
+    # Beijing time 21:31. Retry missed or unsuccessful publications.
+    - cron: "31 13 * * 1-5"
   workflow_dispatch:
     inputs:
       run_date:
-        description: "Run date in YYYY-MM-DD format, or today for Asia/Shanghai"
+        description: "YYYY-MM-DD, today (Asia/Shanghai), or catch-up for missing reports"
         required: false
         default: "today"
 
@@ -17,9 +19,15 @@ permissions:
   actions: read
   contents: write
 
+concurrency:
+  group: daily-report-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   daily-report:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       USE_LIVE_DATA: "1"
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -30,6 +38,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          # Queued runs need the snapshot published by the preceding job.
+          ref: ${{ github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -43,73 +54,61 @@ jobs:
       - name: Run tests
         run: pytest
 
-      - name: Resolve run date
+      - name: Resolve report dates
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
           INPUT_DATE: ${{ inputs.run_date }}
         run: |
-          if [ "$EVENT_NAME" = "schedule" ]; then
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" || "$INPUT_DATE" == "catch-up" ]]; then
             CREATED_AT=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
-            RUN_DATE=$(python -c 'import sys; from bond_futures_monitor.trading_calendar import scheduled_run_date; print(scheduled_run_date(sys.argv[1]))' "$CREATED_AT")
-          else
-            RUN_DATE=$(python -c 'import sys; from bond_futures_monitor.cli import resolve_run_date; print(resolve_run_date(sys.argv[1]))' "${INPUT_DATE:-today}")
-          fi
-          echo "Resolved trading date: $RUN_DATE"
-          echo "RUN_DATE=$RUN_DATE" >> "$GITHUB_ENV"
-
-      - name: Check trading calendar
-        id: calendar
-        shell: bash
-        run: |
-          python - <<'PY'
+            RUN_DATES=$(python - "$CREATED_AT" <<'PY'
           import os
-          from bond_futures_monitor.trading_calendar import is_trading_day
+          import sys
+          from pathlib import Path
+          from bond_futures_monitor.reports.publication import pending_report_dates
+          from bond_futures_monitor.trading_calendar import scheduled_run_date
 
-          run_date = os.environ["RUN_DATE"]
-          is_open = is_trading_day(run_date)
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"is_open={str(is_open).lower()}\n")
-          print(f"{run_date}: {'trading day' if is_open else 'market closed; skipping report and publication'}")
+          cutoff = scheduled_run_date(sys.argv[1])
+          print(" ".join(pending_report_dates(
+              Path(os.environ["REPORTS_OUTPUT_DIR"]), Path(os.environ["DATABASE_PATH"]), cutoff,
+          )))
           PY
+            )
+          else
+            RUN_DATES=$(python -c 'import sys; from bond_futures_monitor.cli import resolve_run_date; print(resolve_run_date(sys.argv[1]))' "${INPUT_DATE:-today}")
+          fi
+          echo "Report candidates: ${RUN_DATES:-none}"
+          echo "RUN_DATES=$RUN_DATES" >> "$GITHUB_ENV"
 
-      - name: Run daily monitor
-        if: steps.calendar.outputs.is_open == 'true'
+      - name: Generate and publish reports
+        if: env.RUN_DATES != ''
         shell: bash
         env:
           INPUT_DATE: ${{ inputs.run_date }}
         run: |
-          args=(run --date "$RUN_DATE")
-          if [[ -n "$INPUT_DATE" && "${INPUT_DATE,,}" != "today" ]]; then
-            args+=(--as-of-macro)
-          fi
-          python -m bond_futures_monitor.cli "${args[@]}"
-
-      # The SQLite database is version-controlled (see .gitignore), so each run
-      # commits the updated database alongside the report. This gives reliable
-      # cross-day history without depending on the GitHub Actions cache, which
-      # is evicted after 7 days of inactivity or when the repo cache exceeds
-      # its size limit.
-      - name: Commit report and database
-        if: steps.calendar.outputs.is_open == 'true'
-        shell: bash
-        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f "reports_output/${RUN_DATE}_daily_report.md"
-          git add -f reports_output/assets/${RUN_DATE}_*.svg
-          git add -f reports_output/daily_features.csv
-          git add -f "reports_output/${RUN_DATE:0:4}_index.md"
-          git add data/bond_futures_monitor.db
-          if git diff --cached --quiet; then
-            echo "No changes to commit."
-          else
-            git commit -m "report: update daily bond futures report ${RUN_DATE}"
-            # A scheduled run can race a manual push to main. The database is a
-            # binary snapshot, so rebase (not merge) onto the latest main and
-            # retry once before failing.
-            git pull --rebase origin "${GITHUB_REF_NAME}" \
-              && git push \
-              || (git pull --rebase origin "${GITHUB_REF_NAME}" && git push)
-          fi
+          for RUN_DATE in $RUN_DATES; do
+            IS_OPEN=$(python -c 'import sys; from bond_futures_monitor.trading_calendar import is_trading_day; print(is_trading_day(sys.argv[1]))' "$RUN_DATE")
+            if [[ "$IS_OPEN" == "False" ]]; then
+              echo "$RUN_DATE: market closed"
+              continue
+            fi
+            echo "$RUN_DATE: trading day"
+            args=(run --date "$RUN_DATE")
+            if [[ -n "$INPUT_DATE" && "${INPUT_DATE,,}" != "today" ]]; then
+              args+=(--as-of-macro)
+            fi
+            python -m bond_futures_monitor.cli "${args[@]}"
+
+            # Publish each completed date before starting the next one.
+            git add -f "reports_output/${RUN_DATE}_daily_report.md" \
+              reports_output/assets/"${RUN_DATE}_"*.svg \
+              reports_output/daily_features.csv "reports_output/${RUN_DATE:0:4}_index.md"
+            git add data/bond_futures_monitor.db
+            if ! git diff --cached --quiet; then
+              git commit -m "report: update daily bond futures report ${RUN_DATE}"
+              git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+            fi
+          done
