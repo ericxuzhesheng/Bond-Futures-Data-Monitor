@@ -366,7 +366,7 @@ AkShare 财联社电报可用
 ### 运行记录
 
 ```text
-database: data/repair-2026-12-07-08-hddlx964/data/bond_futures_monitor.db
+database: data/bond_futures_monitor.db
 futures_quotes: 4
 bond_yields: 5
 funding_rates: 8
