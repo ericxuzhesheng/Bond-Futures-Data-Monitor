@@ -89,6 +89,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          CHECK_DATES=()
           for RUN_DATE in $RUN_DATES; do
             IS_OPEN=$(python -c 'import sys; from bond_futures_monitor.trading_calendar import is_trading_day; print(is_trading_day(sys.argv[1]))' "$RUN_DATE")
             if [[ "$IS_OPEN" == "False" ]]; then
@@ -111,4 +112,24 @@ jobs:
               git commit -m "report: update daily bond futures report ${RUN_DATE}"
               git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
             fi
+            CHECK_DATES+=("$RUN_DATE")
           done
+          echo "HITHINK_CHECK_DATES=${CHECK_DATES[*]}" >> "$GITHUB_ENV"
+
+      - name: Cross-check with Hithink Financial API
+        id: hithink
+        if: env.HITHINK_CHECK_DATES != ''
+        continue-on-error: true
+        env:
+          HITHINK_FINANCE_API_KEY: ${{ secrets.HITHINK_FINANCE_API_KEY }}
+        run: >-
+          python scripts/check_hithink.py --input data/bond_futures_monitor.db
+          --report "$RUNNER_TEMP/hithink-cross-check.json" --dates $HITHINK_CHECK_DATES
+
+      - name: Save Hithink cross-check report
+        if: steps.hithink.outcome == 'success' || steps.hithink.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hithink-cross-check
+          path: ${{ runner.temp }}/hithink-cross-check.json
+          retention-days: 14

@@ -1030,3 +1030,7 @@ Possible extensions include: adding ChinaBond valuations, interbank transactions
 ## License
 
 MIT License.
+
+## 同花顺数据对账
+
+比较 TS、TF、T、TL 当日主力收盘价。两个来源的主力合约可能不同，超过 0.01 点时标记复核合约或价格。缺数、差异和接口错误会单独记录。现有数据源和研究结果仅由原流程更新。配置 Actions Secret `HITHINK_FINANCE_API_KEY` 后，检查结果见工作流的 `hithink-cross-check` 产物。缺少凭据时报告 `skipped`。
